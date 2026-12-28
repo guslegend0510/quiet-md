@@ -76,14 +76,14 @@ impl Store {
     /// have moved: a folder of pictures inside one of them is taken from where it is now. What fails
     /// to move stays, a warning.
     pub(super) fn move_own_dirs(&mut self, own: &[(String, String)], folders: &[(String, String)]) {
+        let record = |old: PathBuf, new: PathBuf| {
+            for journal in self.file_changes.iter().filter_map(|w| w.upgrade()) {
+                journal.lock().unwrap().assets.push((old.clone(), new.clone()));
+            }
+        };
         for (from, dest) in own {
             let now = folders.iter().find_map(|(p, to)| format!("{from}/").strip_prefix(p.as_str()).map(|r| format!("{to}/{}", r.trim_end_matches('/')))).unwrap_or_else(|| from.clone());
             let original = self.abs(from);
-            let record = |old: PathBuf, new: PathBuf| {
-                for journal in self.file_changes.iter().filter_map(|w| w.upgrade()) {
-                    journal.lock().unwrap().assets.push((old.clone(), new.clone()));
-                }
-            };
             let target = self.abs(dest);
             if now == *dest {
                 record(original, target);
@@ -91,6 +91,8 @@ impl Store {
                 self.warnings.push(format!("未能移动文档的图片文件夹（{now}）：{e}"));
             }
         }
+        // A whole folder took its pictures with it, without a separate move for each page.
+        for (from, to) in folders { record(self.abs(from), self.abs(to)); }
     }
 
     /// Merging into an existing directory may leave collisions behind. Only
@@ -288,6 +290,7 @@ fn copy_tree(from: &Path, to: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::editor::core::Core;
     use crate::model::{Block, BlockKind, RichText};
 
     fn image(src: &Path) -> Block { Block::new(BlockKind::Image { src_kind: "src".into(), src: src.to_string_lossy().into_owned(), width: None, height: None, caption: None, crop: None, share: None }, RichText::default()) }
@@ -332,6 +335,30 @@ mod tests {
         let id = s.index.iter().find(|(_, m)| m.rel == "生活/记.md").map(|(k, _)| k.clone()).unwrap();
         s.rename(&f, "工作").unwrap();
         assert!(names_it(&s, &id, &d.join("工作/图/x.png")), "{}", text(&s, &id));
+    }
+
+    /// A relative link stays the same on disk, but the open editor holds an absolute path.
+    #[test]
+    fn an_open_markdown_page_keeps_its_picture_after_a_folder_rename() {
+        let d = crate::vfs::TestDir::new("fdl-own-open-folder");
+        let mut s = Store::open_at(d.to_path_buf()).unwrap();
+        let folder = s.create_folder("Old", None).unwrap();
+        let id = s.create_markdown_in(&page("Note", vec![Block::text("text")]), "", Some(&folder)).unwrap();
+        picture(&mut s, &id, "a.png");
+        let mut editor = Core::new(s.load_for_edit(&id, false).unwrap());
+
+        let mut writer = s.tree_writer();
+        let journal = writer.track_file_changes();
+        writer.rename(&folder, "New").unwrap();
+        writer.list();
+        editor.follow_assets(&journal.take_assets());
+        s.adopt(writer);
+
+        editor.insert_text("edited ");
+        s.save_editor_naming_later(&id, &editor.doc).unwrap();
+        let p = d.join("New/Note.assets/a.png");
+        assert!(p.fs_is_file() && names_it(&s, &id, &p), "{}", text(&s, &id));
+        assert_eq!(editor.doc.asset_sources(), [p.to_string_lossy().into_owned()]);
     }
 
     /// The window's way, as found on 0.2.14's release run: a page's picture saved after a listing
@@ -461,8 +488,12 @@ mod tests {
         assert_eq!(shown(&s, &other), vec![q]);
         // the folder, with its 正文, renamed as one
         let folder = s.index[&id].parent.clone().unwrap();
+        let mut editor = Core::new(s.load_for_edit(&id, false).unwrap());
+        let journal = s.track_file_changes();
         s.rename(&folder, "周记").unwrap();
+        editor.follow_assets(&journal.take_assets());
         let r = d.join("项目/周记/周记.assets/a.png");
+        assert_eq!(editor.doc.asset_sources(), [r.to_string_lossy().into_owned()]);
         assert!(r.fs_is_file(), "{:?}", s.index[&id].rel);
         assert_eq!(shown(&s, &id), vec![r.clone()]);
         assert_eq!(shown(&s, &other), vec![r]);

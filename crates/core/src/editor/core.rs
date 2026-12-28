@@ -1396,10 +1396,17 @@ impl Core {
 
     /// Follow a library rename in the live document and undo snapshots (#899, #921).
     pub fn follow_assets(&mut self, moves: &[(std::path::PathBuf, std::path::PathBuf)]) -> bool {
-        let moved = |src: &str| moves.iter().find_map(|(from, to)| {
-            let tail = std::path::Path::new(src).strip_prefix(from).ok()?;
-            Some(if tail.as_os_str().is_empty() { to.clone() } else { to.join(tail) }.to_string_lossy().into_owned())
-        });
+        // A folder and its 正文 can be renamed in turn: A/A.assets → B/A.assets → B/B.assets.
+        let moved = |src: &str| {
+            let src = std::path::Path::new(src);
+            let mut path: Option<std::path::PathBuf> = None;
+            for (from, to) in moves {
+                if let Ok(tail) = path.as_deref().unwrap_or(src).strip_prefix(from) {
+                    path = Some(if tail.as_os_str().is_empty() { to.clone() } else { to.join(tail) });
+                }
+            }
+            path.map(|p| p.to_string_lossy().into_owned())
+        };
         let touches = |b: &Block| {
             let mut hit = false;
             each_block(std::slice::from_ref(b), &mut |b| {
